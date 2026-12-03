@@ -14,6 +14,7 @@ import '../../core/matching/match_vocab.dart';
 import '../../core/network/dio_factory.dart';
 import '../../core/storage/prefs.dart';
 import '../lossless/lossless_source.dart';
+import '../zarz/zarz.dart';
 import 'hybrid_cenc.dart';
 import 'local_media_server.dart';
 
@@ -38,6 +39,9 @@ import 'local_media_server.dart';
 ///   exhaustion answers 429 + `Retry-After` (+ `X-Quota-*` headers).
 class AddonApi implements LosslessSource {
   final List<String> bases;
+
+  /// Built-in Tidal / Qobuz sources (`zarz://…` entries of the list).
+  final Zarz? zarz;
   final Dio _dio;
   final ResolvedStreamCache _streamCache = ResolvedStreamCache(maxEntries: 16);
   final Map<String, Future<ResolvedStream?>> _inflight = {};
@@ -57,10 +61,12 @@ class AddonApi implements LosslessSource {
   /// Read by the Sources settings page; unknown until first playback.
   final Map<String, AddonQuota> quotaByBase = {};
 
-  AddonApi(List<String> rawBases, [Dio? dio])
+  AddonApi(List<String> rawBases, [Dio? dio, this.zarz])
       : bases = [
           for (final b in rawBases)
-            if (parseAddonUrl(b) != null)
+            if (zarz?.provider(b) != null)
+              zarz!.provider(b)!.url
+            else if (parseAddonUrl(b) != null)
               parseAddonUrl(b)!.root,
         ],
         _dio = dio ??
@@ -227,6 +233,14 @@ class AddonApi implements LosslessSource {
   Future<List<AddonTrack>> searchTracks(String query,
       {int limit = 15, String quality = 'lossless', bool atmos = false}) async {
     for (final root in bases) {
+      final builtIn = zarz?.provider(root);
+      if (builtIn != null) {
+        try {
+          final out = await builtIn.search(query);
+          if (out.isNotEmpty) return out.take(limit).toList();
+        } catch (_) {}
+        continue;
+      }
       try {
         final path = '${Uri.parse(root).path}search';
         final res = await _dio.get<Map<String, dynamic>>(
@@ -1026,6 +1040,27 @@ class AddonApi implements LosslessSource {
     required String artist,
     Duration timeout = _mintTimeout,
   }) async {
+    final builtIn = zarz?.provider(root);
+    if (builtIn != null) {
+      final Map<String, dynamic>? answer;
+      try {
+        answer = await builtIn.stream(trackId, serverQuality).timeout(timeout);
+      } on TimeoutException {
+        return null;
+      }
+      if (answer == null) return null;
+      return _toResolvedStream(
+        root,
+        // '#' would cut the local media server's URL short.
+        trackId.replaceAll('#', '_'),
+        serverQuality,
+        answer,
+        wantAtmos: wantAtmos,
+        isAtmosPreferred: isAtmosPreferred,
+        title: title,
+        artist: artist,
+      );
+    }
     final path = '${Uri.parse(root).path}stream/$trackId';
     Map<String, dynamic>? data;
     // One retry on transient mint failures (network blip, slow
@@ -1714,6 +1749,11 @@ class AddonApi implements LosslessSource {
 
       for (final match in targetCandidates.take(wantAtmos ? 3 : 2)) {
         for (final root in bases) {
+          // A built-in source's ids mean nothing to an addon, and back.
+          final owner = zarz?.provider(root);
+          if (owner != null ? !owner.owns(match.id) : Zarz.isZarz(match.id)) {
+            continue;
+          }
           try {
             final remaining = _mintBudget - mintSw.elapsed;
             if (remaining <= const Duration(milliseconds: 400)) {
@@ -1936,7 +1976,8 @@ final addonNoticeProvider = StateProvider<String?>((_) => null);
 /// With no URLs configured this still constructs (unconfigured), so
 /// every consumer falls through to YouTube without branching.
 final losslessApiProvider = Provider<LosslessSource>((ref) {
-  return AddonApi(ref.watch(prefsProvider).addonUrls);
+  return AddonApi(
+      ref.watch(prefsProvider).addonUrls, null, ref.watch(zarzProvider));
 });
 
 /// Validated manifest per addon root (null = unreachable/invalid).

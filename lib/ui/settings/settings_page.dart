@@ -20,6 +20,7 @@ import '../../core/diagnostics/diagnostics_log.dart';
 import '../../core/env/app_env.dart';
 import '../../core/storage/prefs.dart';
 import '../../features/addons/addon_api.dart';
+import '../../features/zarz/zarz.dart';
 import '../../features/innertube/innertube_api.dart';
 import '../../features/innertube/yt_library_providers.dart';
 import '../../features/innertube/yt_session_keeper.dart';
@@ -2874,6 +2875,8 @@ class _Sources extends ConsumerWidget {
               url: u,
               quota: quotas[u],
               onRemove: () async {
+                // A removed built-in source must not keep its broker session.
+                await ref.read(zarzProvider).provider(u)?.session.forget();
                 await onUpdate(
                   (p) => p.setAddonUrls(urls.where((e) => e != u).toList()),
                 );
@@ -2881,12 +2884,32 @@ class _Sources extends ConsumerWidget {
               },
             ),
           const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: WaveFilledButton(
-              onPressed: () => _addAddonDialog(context, ref, urls, onUpdate),
-              child: const Text('Add addon'),
-            ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              WaveFilledButton(
+                onPressed: () => _addAddonDialog(context, ref, urls, onUpdate),
+                child: const Text('Add addon'),
+              ),
+              for (final p in ref.watch(zarzProvider).providers)
+                if (!urls.contains(p.url))
+                  WaveButton(
+                    onPressed: () async {
+                      if (!await _verifyBuiltIn(context, p)) return;
+                      await onUpdate((prefs) => prefs.setAddonUrls([...urls, p.url]));
+                      ref.invalidate(losslessApiProvider);
+                    },
+                    child: Text('Add ${p.label}'),
+                  ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Tidal and Qobuz stream lossless through the zarz broker Mornye '
+            'uses, after one check in your browser. Sources are asked in the '
+            'order of this list.',
+            style: TextStyle(fontSize: 12),
           ),
           const SizedBox(height: 8),
           const Text(
@@ -3003,6 +3026,8 @@ class _AddonRow extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final builtIn = ref.watch(zarzProvider).provider(url);
+    if (builtIn != null) return _BuiltInRow(provider: builtIn, onRemove: onRemove);
     final manifest = ref.watch(addonManifestProvider(url)).valueOrNull;
     final host = Uri.tryParse(url)?.host ?? url;
     return Padding(
@@ -3035,6 +3060,118 @@ class _AddonRow extends ConsumerWidget {
           ),
           WaveButton(onPressed: () => onRemove(), child: const Text('Remove')),
         ],
+      ),
+    );
+  }
+}
+
+/// Runs the browser check for [p], with a dialog to wait in. True once verified.
+Future<bool> _verifyBuiltIn(BuildContext context, ZarzProvider p) async {
+  Object? error;
+  var waiting = true;
+  final navigator = Navigator.of(context, rootNavigator: true);
+  Zarz.verify(p).then((v) => v, onError: (Object e) {
+    error = e;
+    return false;
+  }).then((v) {
+    if (waiting) navigator.pop(v);
+  });
+  final ok = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialogContext) => ContentDialog(
+      title: Text('Verify ${p.label}'),
+      content: const Text(
+        'Finish the check in the browser tab that just opened. '
+        'This window closes by itself.',
+      ),
+      actions: [
+        WaveButton(
+          onPressed: () => Navigator.of(dialogContext).pop(false),
+          child: const Text('Cancel'),
+        ),
+      ],
+    ),
+  );
+  waiting = false;
+  final failure = error;
+  if (failure != null && context.mounted) {
+    await showDialog(
+      context: context,
+      builder: (dialogContext) => ContentDialog(
+        title: Text('${p.label} not verified'),
+        content: Text('$failure'),
+        actions: [
+          WaveFilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+  return ok == true;
+}
+
+class _BuiltInRow extends StatefulWidget {
+  final ZarzProvider provider;
+  final Future<void> Function() onRemove;
+  const _BuiltInRow({required this.provider, required this.onRemove});
+
+  @override
+  State<_BuiltInRow> createState() => _BuiltInRowState();
+}
+
+class _BuiltInRowState extends State<_BuiltInRow> {
+  late Future<bool> _verified = widget.provider.session.isVerified();
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: FutureBuilder<bool>(
+        future: _verified,
+        builder: (context, snap) {
+          final verified = snap.data;
+          return Row(
+            children: [
+              const Icon(FluentIcons.cloud, size: 18),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(widget.provider.label, style: WaveType.trackTitle),
+                    Text(
+                      verified == null
+                          ? 'zarz broker'
+                          : verified
+                              ? 'zarz broker · verified'
+                              : 'zarz broker · verification needed',
+                      style: WaveType.meta.copyWith(
+                        color: waveTextSecondary(context),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (verified == false) ...[
+                WaveButton(
+                  onPressed: () async {
+                    await _verifyBuiltIn(context, widget.provider);
+                    if (mounted) {
+                      setState(() => _verified = widget.provider.session.isVerified());
+                    }
+                  },
+                  child: const Text('Verify'),
+                ),
+                const SizedBox(width: 8),
+              ],
+              WaveButton(onPressed: () => widget.onRemove(), child: const Text('Remove')),
+            ],
+          );
+        },
       ),
     );
   }
